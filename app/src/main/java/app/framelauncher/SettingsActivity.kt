@@ -47,10 +47,17 @@ class SettingsActivity : Activity() {
             setPadding(dp(24), dp(16), dp(24), dp(48))
         }
         setContentView(ScrollView(this).apply { addView(content) })
+        actionBar?.setDisplayHomeAsUpEnabled(true)   // back arrow to the frame
+    }
+
+    override fun onOptionsItemSelected(item: android.view.MenuItem): Boolean {
+        if (item.itemId == android.R.id.home) { finish(); return true }
+        return super.onOptionsItemSelected(item)
     }
 
     override fun onResume() {
         super.onResume()
+        ReturnButton.hide(this)
         cfg = Store.load(this)
         render()
     }
@@ -134,12 +141,12 @@ class SettingsActivity : Activity() {
         row(
             button(if (cfg.pin.isBlank()) "Set settings PIN" else "Change / remove PIN") { editPin() },
         )
-        content.addView(text("Open settings from the frame: hold the top-left corner for 2.5 seconds.", 14f, dim = true))
+        content.addView(text("Open settings from the frame: slide up the tab at the bottom of the screen and choose Settings.", 14f, dim = true))
 
         header("Other")
         row(
-            button("Android settings") { startActivity(Intent(Settings.ACTION_SETTINGS)) },
-            button("Wi-Fi") { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) },
+            button("Android settings") { ReturnButton.launch(this, Intent(Settings.ACTION_SETTINGS)) },
+            button("Wi-Fi") { ReturnButton.launch(this, Intent(Settings.ACTION_WIFI_SETTINGS)) },
             button("Other apps…") { pickApp() },
         )
     }
@@ -339,7 +346,7 @@ class SettingsActivity : Activity() {
             .setTitle("Open app")
             .setItems(apps.map { it.loadLabel(pm) }.toTypedArray()) { _, i ->
                 val ai = apps[i].activityInfo
-                startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                ReturnButton.launch(this, Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
                     .setClassName(ai.packageName, ai.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
             .show()

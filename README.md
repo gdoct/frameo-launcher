@@ -37,11 +37,17 @@ app.
 - **Show now.** You can manually pick a mode from settings. It stays until the
   next scheduled switch, or until you tap "Resume schedule".
 - **Swipes** in photo, clock and animation modes: left/right for next/previous,
-  up for the next screensaver (NAS photos, Picsum, split-flap clock, wireframe;
-  until the next scheduled switch), down to restart the mode.
-- **Hidden settings.** There's no visible UI. Hold your finger on the top-left
-  corner for 2.5 seconds to open settings. You can protect this with a numeric
-  PIN.
+  down to restart the mode.
+- **Slide-up toolbar.** A small gripper tab sits at the bottom centre. Tap it or
+  drag it up to slide in the toolbar; drag it down, tap outside it, or wait 12
+  seconds to slide it away. After 10 seconds without touches the tab fades to
+  a faint hint until the screen is touched again. Buttons: one per screensaver, Home Assistant (the
+  first web page mode), Intercom (https://intercom.drdata.nl) and Settings. A
+  button always restarts that mode from its start page, also when it's already
+  showing, and keeps it until the next scheduled switch. Settings can be
+  protected with a numeric PIN. The settings screen has a back arrow to the
+  frame, and Wi-Fi, Android settings and other apps opened from it get a
+  floating "Back to frame" button.
 - **Screen-off peek.** If someone wakes the screen while it's in Screen off mode,
   a dim clock shows briefly and then the screen goes dark again.
 - **Kiosk behaviour.** As the home app it starts on boot, hides the system bars
@@ -87,6 +93,10 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 # Let it turn the screen off (needed for "Screen off" mode)
 adb shell dpm set-active-admin app.framelauncher/.AdminReceiver
+
+# Let it float a "Back to frame" button over Wi-Fi, Android settings and other
+# apps opened from settings (the frame has no navigation bar to get back)
+adb shell appops set app.framelauncher SYSTEM_ALERT_WINDOW allow
 ```
 
 Without the device-admin step, Screen off mode only dims the screen to minimum and
@@ -122,7 +132,7 @@ relies on the system screen timeout.
 
 ```
 app/src/main/java/app/framelauncher/
-  MainActivity.kt      the full-screen display: hosts the modes, swipes, hidden corner
+  MainActivity.kt      the full-screen display: hosts the modes, swipes, tap toolbar
   PhotoShow.kt         native photo slideshow, photo sources (NAS service, Picsum), disk cache
   FlipClockView.kt     split-flap clock with weather
   WireView.kt          wireframe animations
