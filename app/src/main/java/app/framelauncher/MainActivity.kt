@@ -51,6 +51,8 @@ class MainActivity : Activity() {
         private const val GRIP_FADE_MS = 10_000L
         private const val GRIP_DIM_ALPHA = 0.1f
         private const val TAP_MS = 400L
+        /** Backlight level while a web page is dimmed: barely visible, but still on. */
+        private const val DIM_LEVEL = 1
         const val INTERCOM_URL = "https://intercom.drdata.nl"
     }
 
@@ -66,6 +68,9 @@ class MainActivity : Activity() {
     private lateinit var grip: FrameLayout
     private lateinit var toolbar: LinearLayout
     private var drawerOpen = false
+    /** Details of the photo(s) on screen, floating above the open toolbar during a NAS photo show. */
+    private lateinit var infoPanel: LinearLayout
+    private var infoShown = false
     /** Set when a page is loaded from a toolbar button, so Back can't leave its start page. */
     private var clearHistoryOnLoad = false
 
@@ -81,12 +86,18 @@ class MainActivity : Activity() {
     private var previewRev = 0L
     private var shownBrightness = 200
     private var shownIntervalSec = 30
+    private var shownDimMin = 0
     private var peeking = false
     private var resumed = false
+    /** The web page timed out and the backlight is down to [DIM_LEVEL] until the next touch. */
+    private var dimmed = false
+    /** Swallow the rest of the touch that woke a dimmed screen, so it can't press anything. */
+    private var swallowTouch = false
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            if (i.action == Intent.ACTION_SCREEN_ON && shownType == ModeType.OFF) startPeek()
+            if (i.action != Intent.ACTION_SCREEN_ON) return
+            if (shownType == ModeType.OFF) startPeek() else undim()
         }
     }
 
@@ -123,12 +134,14 @@ class MainActivity : Activity() {
         web.onResume()
         apply(force = false)
         restartAdvance()
+        undim()
         ui.removeCallbacks(periodicCheck)
         ui.postDelayed(periodicCheck, CHECK_MS)
     }
 
     override fun onPause() {
         resumed = false
+        ui.removeCallbacks(dimRunnable)
         ui.removeCallbacks(periodicCheck)
         ui.removeCallbacks(advance)
         if (shownType != ModeType.WEB) web.onPause()
@@ -202,6 +215,8 @@ class MainActivity : Activity() {
         root.addView(showHost, FrameLayout.LayoutParams(match, match))
         root.addView(black, FrameLayout.LayoutParams(match, match))
         root.addView(banner, FrameLayout.LayoutParams(match, match))
+        root.addView(buildInfoPanel(), FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         root.addView(buildDrawer(), FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         setContentView(root)
@@ -254,12 +269,17 @@ class MainActivity : Activity() {
             (p.type == ModeType.WEB && p.url != shownUrl) ||
             (currentShow != null && p.showKey() != shownKey)
         if (!changed) {
-            setBrightness(p.brightness) // brightness edits apply without a reload
+            shownBrightness = p.brightness
+            if (shownDimMin != p.dimAfterMin) { shownDimMin = p.dimAfterMin; undim() }
+            if (!dimmed) setBrightness(p.brightness) // brightness edits apply without a reload
             return
         }
         Log.i(TAG, "showing ${p.name} (${p.type})")
         shownPresetId = p.id; shownType = p.type
         shownBrightness = p.brightness; shownIntervalSec = p.intervalSec
+        shownDimMin = if (p.type == ModeType.WEB) p.dimAfterMin else 0
+        dimmed = false
+        ui.removeCallbacks(dimRunnable)
         ui.removeCallbacks(reloadRunnable)
 
         if (p.type != ModeType.WEB) web.onPause()
@@ -290,6 +310,7 @@ class MainActivity : Activity() {
                 }
                 keepScreenOn(true); setBrightness(p.brightness)
                 Engine.wakeScreen(this)
+                scheduleDim()
             }
             ModeType.CLOCK -> {
                 stopShow()
@@ -321,6 +342,7 @@ class MainActivity : Activity() {
         val match = FrameLayout.LayoutParams.MATCH_PARENT
         showHost.addView(show.view, FrameLayout.LayoutParams(match, match))
         currentShow = show
+        if (show is PhotoShowView) show.onSlide = { if (infoShown) refreshInfo() }
         shownKey = p.showKey()
         advanceMs = if (p.type.timed) interval else 0
         showOnly(showHost)
@@ -329,6 +351,7 @@ class MainActivity : Activity() {
 
     private fun stopShow() {
         ui.removeCallbacks(advance)
+        hideInfoPanel()
         currentShow?.stop()
         currentShow = null
         shownKey = null
@@ -391,6 +414,30 @@ class MainActivity : Activity() {
         apply(force = true)
     }
 
+    // ---------- dimming a web page after a while without touches ----------
+
+    private val dimRunnable = Runnable {
+        if (shownType != ModeType.WEB || shownDimMin <= 0 || !resumed) return@Runnable
+        Log.i(TAG, "no touches for ${shownDimMin}m; dimming")
+        dimmed = true
+        setBrightness(DIM_LEVEL)
+    }
+
+    /** (Re)starts the countdown to dimming, if the showing page has one. */
+    private fun scheduleDim() {
+        ui.removeCallbacks(dimRunnable)
+        if (shownType == ModeType.WEB && shownDimMin > 0 && resumed) ui.postDelayed(dimRunnable, shownDimMin * 60_000L)
+    }
+
+    /** Back to full brightness and restart the countdown. */
+    private fun undim() {
+        if (dimmed) {
+            dimmed = false
+            if (shownType == ModeType.WEB) setBrightness(shownBrightness)
+        }
+        scheduleDim()
+    }
+
     // ---------- touch: swipes for shows, tap outside closes the drawer ----------
 
     private var swipeX = 0f
@@ -402,6 +449,15 @@ class MainActivity : Activity() {
     private var downInDrawer = false
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            swallowTouch = dimmed
+            undim()
+            if (swallowTouch) wakeGrip()
+        }
+        if (swallowTouch) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) swallowTouch = false
+            return true
+        }
         if (peeking && ev.action == MotionEvent.ACTION_DOWN) {
             // Touch during a peek extends it.
             ui.removeCallbacks(endPeek)
@@ -433,6 +489,9 @@ class MainActivity : Activity() {
     private fun inDrawer(ev: MotionEvent): Boolean {
         val r = android.graphics.Rect()
         drawer.getHitRect(r)   // includes the slide offset
+        if (r.contains(ev.x.toInt(), ev.y.toInt())) return true
+        if (!infoShown) return false
+        infoPanel.getHitRect(r)
         return r.contains(ev.x.toInt(), ev.y.toInt())
     }
 
@@ -516,11 +575,13 @@ class MainActivity : Activity() {
             .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
         ui.removeCallbacks(hideToolbar)
         ui.postDelayed(hideToolbar, TOOLBAR_MS)
+        showInfoPanel()
     }
 
     /** Slides the toolbar back down so only the gripper shows. */
     private val hideToolbar = Runnable {
         drawerOpen = false
+        hideInfoPanel()
         drawer.animate().cancel()
         drawer.animate().translationY(toolbar.height.toFloat()).setDuration(200)
             .setInterpolator(android.view.animation.AccelerateInterpolator(1.5f)).start()
@@ -537,6 +598,157 @@ class MainActivity : Activity() {
         grip.alpha = 1f
         ui.removeCallbacks(fadeGrip)
         ui.postDelayed(fadeGrip, GRIP_FADE_MS)
+    }
+
+    // ---------- photo details panel ----------
+
+    private fun buildInfoPanel(): View {
+        val d = resources.displayMetrics.density
+        infoPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding((22 * d).toInt(), (16 * d).toInt(), (22 * d).toInt(), (16 * d).toInt())
+            background = android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xF01E2229.toInt(), 0xF5121418.toInt())
+            ).apply { cornerRadius = 20 * d; setStroke((1 * d).toInt(), 0x1FFFFFFF) }
+            elevation = 12f
+            visibility = View.GONE
+            isClickable = true   // touches on the panel don't reach the show behind it
+        }
+        return infoPanel
+    }
+
+    /** Shows the panel above the open toolbar when the show on screen is one with photo details. */
+    private fun showInfoPanel() {
+        val show = currentShow as? PhotoShowView ?: return
+        if (!show.hasInfo || show.current.isEmpty()) return
+        val d = resources.displayMetrics.density
+        (infoPanel.layoutParams as FrameLayout.LayoutParams).bottomMargin = drawer.height + (12 * d).toInt()
+        infoPanel.requestLayout()
+        if (!infoShown) {
+            infoShown = true
+            infoPanel.animate().cancel()
+            infoPanel.alpha = 0f
+            infoPanel.translationY = 16 * d
+            infoPanel.visibility = View.VISIBLE
+            infoPanel.animate().alpha(1f).translationY(0f).setDuration(240)
+                .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
+        }
+        refreshInfo()
+    }
+
+    private fun hideInfoPanel() {
+        ui.removeCallbacks(showInfoLoading)
+        if (!infoShown) return
+        infoShown = false
+        infoPanel.animate().cancel()
+        infoPanel.animate().alpha(0f).setDuration(160).withEndAction {
+            if (!infoShown) { infoPanel.visibility = View.GONE; infoPanel.removeAllViews() }
+        }.start()
+    }
+
+    /** "Loading" only appears when the lookup is slow, so cached details don't flicker. */
+    private val showInfoLoading = Runnable { if (infoShown) fillInfoPanel(null, 1) }
+
+    private fun refreshInfo() {
+        val show = currentShow as? PhotoShowView ?: return
+        ui.removeCallbacks(showInfoLoading)
+        ui.postDelayed(showInfoLoading, 250)
+        show.details { infos ->
+            ui.removeCallbacks(showInfoLoading)
+            if (infoShown && currentShow === show) fillInfoPanel(infos, infos.size)
+        }
+    }
+
+    /** One column per photo on screen; [infos] null means still loading. */
+    private fun fillInfoPanel(infos: List<PhotoInfo?>?, count: Int) {
+        val d = resources.displayMetrics.density
+        infoPanel.removeAllViews()
+        val colWidth = ((if (count > 1) 340 else 520) * d).toInt()
+        for (i in 0 until count) {
+            if (i > 0) infoPanel.addView(View(this).apply { setBackgroundColor(0x24FFFFFF) },
+                LinearLayout.LayoutParams((1 * d).toInt(), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                    setMargins((18 * d).toInt(), 0, (18 * d).toInt(), 0)
+                })
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val info = infos?.getOrNull(i)
+            when {
+                infos == null -> col.addView(infoText("Loading photo details…", 15f, 0x99FFFFFF.toInt(), colWidth))
+                info == null -> col.addView(infoText("No details for this photo", 15f, 0x99FFFFFF.toInt(), colWidth))
+                else -> fillInfoColumn(col, info, colWidth)
+            }
+            infoPanel.addView(col, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    private fun fillInfoColumn(col: LinearLayout, info: PhotoInfo, width: Int) {
+        val d = resources.displayMetrics.density
+        val title = info.date?.let { SimpleDateFormat("EEEE d MMMM yyyy", Locale.getDefault()).format(it) }
+            ?: info.fileName ?: "Unknown date"
+        col.addView(infoText(title + if (info.favorite) "  ♥" else "", 20f, Color.WHITE, width).apply {
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+        })
+        info.date?.let {
+            col.addView(infoText(SimpleDateFormat("HH:mm", Locale.getDefault()).format(it) + "  ·  " + yearsAgo(it),
+                14f, 0x99FFFFFF.toInt(), width))
+        }
+        val rows = listOf(
+            R.drawable.ic_folder to info.folder?.replace("/", "  ›  "),
+            R.drawable.ic_place to info.place,
+            R.drawable.ic_person to info.people.takeIf { it.isNotEmpty() }?.joinToString(", "),
+            R.drawable.ic_camera to info.camera,
+        )
+        var first = true
+        for ((icon, value) in rows) {
+            if (value == null) continue
+            col.addView(infoText(value, 15f, 0xFFDDE3EA.toInt(), width).apply {
+                val dr = getDrawable(icon)!!.mutate()
+                dr.setTint(0x99FFFFFF.toInt())
+                val sz = (18 * d).toInt()
+                dr.setBounds(0, 0, sz, sz)
+                setCompoundDrawablesRelative(dr, null, null, null)
+                compoundDrawablePadding = (10 * d).toInt()
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, ((if (first) 12 else 6) * d).toInt(), 0, 0)
+            })
+            first = false
+        }
+        info.description?.let {
+            col.addView(infoText(it, 15f, 0xFFDDE3EA.toInt(), width).apply {
+                setTypeface(typeface, android.graphics.Typeface.ITALIC)
+                setPadding(0, (8 * d).toInt(), 0, 0)
+            })
+        }
+        if (info.date != null && info.fileName != null) {
+            col.addView(infoText(info.fileName, 12f, 0x66FFFFFF, width).apply { setPadding(0, (10 * d).toInt(), 0, 0) })
+        }
+    }
+
+    private fun infoText(text: String, size: Float, color: Int, maxW: Int) = TextView(this).apply {
+        this.text = text
+        textSize = size
+        setTextColor(color)
+        maxWidth = maxW
+        maxLines = 3
+        ellipsize = android.text.TextUtils.TruncateAt.END
+    }
+
+    /** "12 jaar geleden" / "3 maanden geleden"; Android's own wording below a month ("3 dagen geleden"). */
+    private fun yearsAgo(date: Date): String {
+        val then = java.util.Calendar.getInstance().apply { time = date }
+        val now = java.util.Calendar.getInstance()
+        var months = (now.get(java.util.Calendar.YEAR) - then.get(java.util.Calendar.YEAR)) * 12 +
+            now.get(java.util.Calendar.MONTH) - then.get(java.util.Calendar.MONTH)
+        if (now.get(java.util.Calendar.DAY_OF_MONTH) < then.get(java.util.Calendar.DAY_OF_MONTH)) months--
+        val nl = Locale.getDefault().language == "nl"
+        return when {
+            months >= 12 -> (months / 12).let { if (nl) "$it jaar geleden" else if (it == 1) "1 year ago" else "$it years ago" }
+            months >= 1 -> if (nl) (if (months == 1) "1 maand geleden" else "$months maanden geleden")
+                else if (months == 1) "1 month ago" else "$months months ago"
+            else -> android.text.format.DateUtils.getRelativeTimeSpanString(
+                date.time, System.currentTimeMillis(), android.text.format.DateUtils.DAY_IN_MILLIS
+            ).toString()
+        }
     }
 
     /** One button per slideshow, Home Assistant, the intercom and settings. Rebuilt each time so settings edits show up. */
@@ -565,6 +777,7 @@ class MainActivity : Activity() {
         addToolbarButton(R.drawable.ic_videocam, "Intercom", active = shownType == ModeType.WEB && shownUrl == INTERCOM_URL) { showManually(intercom) }
         addToolbarDivider()
         addToolbarButton(R.drawable.ic_settings, "Settings", active = false) { hideToolbar.run(); openSettings() }
+        addToolbarButton(R.drawable.ic_power, "Off", active = false) { hideToolbar.run(); turnOffNow() }
     }
 
     /** A round icon with a small caption under it; the showing mode gets the accent fill. */
@@ -649,6 +862,20 @@ class MainActivity : Activity() {
         restartAdvance()
     }
 
+
+    /**
+     * Cuts the display without changing the mode: waking the frame (power button, or the next
+     * scheduled switch) shows the same thing again.
+     */
+    private fun turnOffNow() {
+        Log.i(TAG, "toolbar: screen off")
+        // Let the toolbar finish sliding away before the display goes.
+        ui.postDelayed({
+            if (!Engine.screenOff(this)) {
+                android.widget.Toast.makeText(this, "Can't turn the screen off: device admin not active", android.widget.Toast.LENGTH_LONG).show()
+            }
+        }, 300)
+    }
 
     private fun openSettings() {
         val pin = Store.load(this).pin

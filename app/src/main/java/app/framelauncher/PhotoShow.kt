@@ -27,6 +27,10 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.Random
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -34,11 +38,28 @@ import java.util.concurrent.Executors
 /** A photo to show. [url] is null for photos that only exist in the offline cache. */
 class Photo(val key: String, val url: String?)
 
+/** What the toolbar's photo panel shows about a photo. Any field can be missing. */
+class PhotoInfo(
+    /** Local time where the photo was taken. */
+    val date: Date?,
+    val folder: String?,
+    val fileName: String?,
+    val place: String?,
+    val camera: String?,
+    val people: List<String>,
+    val description: String?,
+    val favorite: Boolean,
+)
+
 interface PhotoSource {
     /** Cache key prefix, so each source can fall back to its own cached photos. */
     val prefix: String
     /** The next few photos. Throws IOException when the source can't be reached. */
     fun batch(width: Int, height: Int): List<Photo>
+    /** True when [info] can say anything; the toolbar only shows a photo panel then. */
+    val hasInfo: Boolean get() = false
+    /** Details for the photo panel. Blocking; throws IOException when the source can't be reached. */
+    fun info(p: Photo): PhotoInfo? = null
 }
 
 /** The NAS photo service (slideshow/frameo-slideshow): GET <base>/api/next. */
@@ -52,6 +73,20 @@ class NasSource(base: String) : PhotoSource {
             val o = arr.getJSONObject(it)
             Photo(prefix + o.getString("id"), URL(URL(base), o.getString("url")).toString())
         }
+    }
+
+    override val hasInfo get() = true
+
+    override fun info(p: Photo): PhotoInfo {
+        val id = p.key.removePrefix(prefix)
+        val o = JSONObject(Net.getString("${base}api/info/" + URLEncoder.encode(id, "UTF-8")))
+        fun str(k: String) = if (o.isNull(k)) null else o.optString(k).trim().ifEmpty { null }
+        val people = o.optJSONArray("people")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
+        return PhotoInfo(
+            date = str("date")?.let { runCatching { SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT).parse(it) }.getOrNull() },
+            folder = str("folder"), fileName = str("fileName"), place = str("place"), camera = str("camera"),
+            people = people, description = str("description"), favorite = o.optBoolean("favorite"),
+        )
     }
 }
 
@@ -135,6 +170,18 @@ class PhotoShowView(
     @Volatile private var token = 0
     @Volatile private var stopped = false
 
+    /** The photo(s) on screen now (two for a portrait pair). UI thread. */
+    var current: List<Photo> = emptyList()
+        private set
+    /** Called on the UI thread whenever a new slide appears. */
+    var onSlide: (() -> Unit)? = null
+    val hasInfo get() = source.hasInfo
+    /** Separate from [worker] so a lookup doesn't wait behind photo downloads. */
+    private val infoWorker: ExecutorService = Executors.newSingleThreadExecutor()
+    private val infoCache = object : LinkedHashMap<String, PhotoInfo>(64, 0.75f, true) {
+        override fun removeEldestEntry(e: MutableMap.MutableEntry<String, PhotoInfo>) = size > 100
+    }
+
     init {
         setBackgroundColor(Color.BLACK)
         layers.forEach { addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)) }
@@ -160,6 +207,7 @@ class PhotoShowView(
     override fun stop() {
         stopped = true
         worker.shutdownNow()
+        infoWorker.shutdownNow()
         ui.removeCallbacksAndMessages(null)
         (kenBurns + fades).forEach { it?.cancel() }
     }
@@ -198,9 +246,16 @@ class PhotoShowView(
         }
         pos = slide.start
         slideSize = slide.size
-        trimHistory()
+        trimHistory()                               // may shift pos; slide.start is stale after this
         val s = slide
-        ui.post { if (t == token && !stopped) display(s.bitmap) }
+        val photos = history.subList(pos, pos + slideSize).toList()
+        ui.post {
+            if (t == token && !stopped) {
+                display(s.bitmap)
+                current = photos
+                onSlide?.invoke()
+            }
+        }
         prefetch(pos + slideSize, 4, w, h)
     }
 
@@ -304,6 +359,25 @@ class PhotoShowView(
         val s = minOf(box.width() / bmp.width, box.height() / bmp.height)
         val dw = bmp.width * s; val dh = bmp.height * s
         return RectF(box.centerX() - dw / 2, box.centerY() - dh / 2, box.centerX() + dw / 2, box.centerY() + dh / 2)
+    }
+
+    /**
+     * Looks up details for the photo(s) on screen and hands them to [done] on the UI thread,
+     * one entry per photo (null where the lookup failed). Not called if the slide changed meanwhile.
+     */
+    fun details(done: (List<PhotoInfo?>) -> Unit) {
+        val photos = current
+        if (photos.isEmpty() || stopped) return
+        infoWorker.execute {
+            val infos = photos.map { p ->
+                synchronized(infoCache) { infoCache[p.key] } ?: try {
+                    source.info(p)?.also { synchronized(infoCache) { infoCache[p.key] = it } }
+                } catch (e: Exception) {
+                    Log.w(TAG, "photo info failed: ${e.message}"); null
+                }
+            }
+            ui.post { if (!stopped && current === photos) done(infos) }
+        }
     }
 
     // ---------- UI thread ----------

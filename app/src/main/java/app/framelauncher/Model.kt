@@ -35,11 +35,14 @@ class Preset(
     /** Weather location. FLIP_CLOCK only. Default De Bilt. */
     var lat: Double = 52.10,
     var lon: Double = 5.18,
+    /** Dim to barely visible after N minutes without a touch (0 = never). WEB only. */
+    var dimAfterMin: Int = 0,
 ) {
     fun toJson() = JSONObject()
         .put("id", id).put("name", name).put("type", type.name)
         .put("url", url).put("brightness", brightness).put("reloadMinutes", reloadMinutes)
         .put("intervalSec", intervalSec).put("lat", lat).put("lon", lon)
+        .put("dimAfterMin", dimAfterMin)
 
     /** Changes when anything that needs the show rebuilt changes (brightness excluded). */
     fun showKey() = "$type|$url|$intervalSec|$lat|$lon"
@@ -55,6 +58,8 @@ class Preset(
             intervalSec = o.optInt("intervalSec", 30).coerceAtLeast(5),
             lat = o.optDouble("lat", 52.10),
             lon = o.optDouble("lon", 5.18),
+            // Web pages saved before this setting existed dim after 2 minutes.
+            dimAfterMin = o.optInt("dimAfterMin", if (o.optString("type") == ModeType.WEB.name) 2 else 0).coerceAtLeast(0),
         )
     }
 }

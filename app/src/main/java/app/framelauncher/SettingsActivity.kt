@@ -119,7 +119,7 @@ class SettingsActivity : Activity() {
             listItem(text("${p.name}\n$desc$bright", 18f), null) { editPreset(p) }
         }
         row(button("+ Add mode") {
-            editPreset(Preset(name = "New mode", type = ModeType.WEB), isNew = true)
+            editPreset(Preset(name = "New mode", type = ModeType.WEB, dimAfterMin = 2), isNew = true)
         })
 
         header("Device")
@@ -223,6 +223,13 @@ class SettingsActivity : Activity() {
         val reloadRow = labelled("Reload every (min)", reload)
         box.addView(reloadRow)
 
+        val dim = EditText(this).apply {
+            setText(if (p.dimAfterMin > 0) p.dimAfterMin.toString() else "")
+            hint = "never"; inputType = InputType.TYPE_CLASS_NUMBER; setSingleLine()
+        }
+        val dimRow = labelled("Dim when untouched for (min)", dim)
+        box.addView(dimRow)
+
         val interval = EditText(this).apply {
             setText(p.intervalSec.toString()); inputType = InputType.TYPE_CLASS_NUMBER; setSingleLine()
         }
@@ -258,6 +265,7 @@ class SettingsActivity : Activity() {
             show(urlRow, t == ModeType.WEB || t == ModeType.PHOTOS)
             url.hint = if (t == ModeType.PHOTOS) "Photo service, e.g. http://nas:8088" else "http://nas.local:8123/dashboard"
             show(reloadRow, t == ModeType.WEB)
+            show(dimRow, t == ModeType.WEB)
             show(intervalRow, t.timed)
             show(latRow, t == ModeType.FLIP_CLOCK)
             show(lonRow, t == ModeType.FLIP_CLOCK)
@@ -279,6 +287,7 @@ class SettingsActivity : Activity() {
                 if (u.isNotEmpty() && !u.contains("://")) u = "http://$u"
                 p.url = u
                 p.reloadMinutes = reload.text.toString().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                p.dimAfterMin = dim.text.toString().toIntOrNull()?.coerceAtLeast(0) ?: 0
                 p.intervalSec = interval.text.toString().toIntOrNull()?.coerceAtLeast(5) ?: 30
                 lat.text.toString().toDoubleOrNull()?.takeIf { it in -90.0..90.0 }?.let { p.lat = it }
                 lon.text.toString().toDoubleOrNull()?.takeIf { it in -180.0..180.0 }?.let { p.lon = it }
