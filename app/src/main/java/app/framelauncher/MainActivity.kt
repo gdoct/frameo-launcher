@@ -54,6 +54,9 @@ class MainActivity : Activity() {
         /** Backlight level while a web page is dimmed: barely visible, but still on. */
         private const val DIM_LEVEL = 1
         const val INTERCOM_URL = "https://intercom.drdata.nl"
+        /** The guest Wi-Fi page goes back to the schedule after this, so the password doesn't linger. */
+        private const val WIFI_SHOW_MS = 60_000L
+        private const val WIFI_ID = "wifi"
     }
 
     private val ui = Handler(Looper.getMainLooper())
@@ -733,25 +736,7 @@ class MainActivity : Activity() {
         ellipsize = android.text.TextUtils.TruncateAt.END
     }
 
-    /** "12 jaar geleden" / "3 maanden geleden"; Android's own wording below a month ("3 dagen geleden"). */
-    private fun yearsAgo(date: Date): String {
-        val then = java.util.Calendar.getInstance().apply { time = date }
-        val now = java.util.Calendar.getInstance()
-        var months = (now.get(java.util.Calendar.YEAR) - then.get(java.util.Calendar.YEAR)) * 12 +
-            now.get(java.util.Calendar.MONTH) - then.get(java.util.Calendar.MONTH)
-        if (now.get(java.util.Calendar.DAY_OF_MONTH) < then.get(java.util.Calendar.DAY_OF_MONTH)) months--
-        val nl = Locale.getDefault().language == "nl"
-        return when {
-            months >= 12 -> (months / 12).let { if (nl) "$it jaar geleden" else if (it == 1) "1 year ago" else "$it years ago" }
-            months >= 1 -> if (nl) (if (months == 1) "1 maand geleden" else "$months maanden geleden")
-                else if (months == 1) "1 month ago" else "$months months ago"
-            else -> android.text.format.DateUtils.getRelativeTimeSpanString(
-                date.time, System.currentTimeMillis(), android.text.format.DateUtils.DAY_IN_MILLIS
-            ).toString()
-        }
-    }
-
-    /** One button per slideshow, Home Assistant, the intercom and settings. Rebuilt each time so settings edits show up. */
+    /** One button per slideshow, Home Assistant, the intercom, guest Wi-Fi and settings. Rebuilt each time so settings edits show up. */
     private fun buildToolbarButtons() {
         toolbar.removeAllViews()
         val cfg = Store.load(this)
@@ -775,6 +760,13 @@ class MainActivity : Activity() {
         val intercom = Preset(id = "intercom", name = "Intercom", type = ModeType.WEB, url = INTERCOM_URL,
             brightness = ha?.brightness ?: shownBrightness)
         addToolbarButton(R.drawable.ic_videocam, "Intercom", active = shownType == ModeType.WEB && shownUrl == INTERCOM_URL) { showManually(intercom) }
+        // The photo service also serves the guest Wi-Fi QR code (home LAN only).
+        val service = configuredShow(cfg, ModeType.PHOTOS)?.url?.trimEnd('/')
+        if (service != null) {
+            val wifi = Preset(id = WIFI_ID, name = "Wi-Fi", type = ModeType.WEB, url = "$service/wifi",
+                brightness = ha?.brightness ?: shownBrightness)
+            addToolbarButton(R.drawable.ic_wifi, "Wi-Fi", active = shownType == ModeType.WEB && shownUrl == wifi.url) { showManually(wifi) }
+        }
         addToolbarDivider()
         addToolbarButton(R.drawable.ic_settings, "Settings", active = false) { hideToolbar.run(); openSettings() }
         addToolbarButton(R.drawable.ic_power, "Off", active = false) { hideToolbar.run(); turnOffNow() }
@@ -845,9 +837,19 @@ class MainActivity : Activity() {
         previewPreset = p
         previewUntil = Schedule.state(Store.load(this)).nextAt ?: Long.MAX_VALUE
         previewRev = Store.revision(this)
-        Log.i(TAG, "toolbar: ${p.name} (${p.type}) until next switch")
+        ui.removeCallbacks(endWifi)
+        if (p.id == WIFI_ID) {
+            previewUntil = minOf(previewUntil, System.currentTimeMillis() + WIFI_SHOW_MS)
+            ui.postDelayed(endWifi, WIFI_SHOW_MS)
+        }
+        Log.i(TAG, "toolbar: ${p.name} (${p.type}) until ${if (p.id == WIFI_ID) "a minute has passed" else "next switch"}")
         if (p.type == ModeType.WEB) clearHistoryOnLoad = true
         apply(force = true)
+    }
+
+    /** Back to the schedule when the Wi-Fi page's minute is up ([apply] sees the preview has expired). */
+    private val endWifi = Runnable {
+        if (previewPreset?.id == WIFI_ID) { previewUntil = 0; apply(force = false) }
     }
 
     /** Left/right: next/previous photo or scene. Down: restart the show. (Up is left to the toolbar gripper.) */

@@ -22,6 +22,7 @@ import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
 import java.io.File
@@ -60,6 +61,24 @@ interface PhotoSource {
     val hasInfo: Boolean get() = false
     /** Details for the photo panel. Blocking; throws IOException when the source can't be reached. */
     fun info(p: Photo): PhotoInfo? = null
+}
+
+/** "12 jaar geleden" / "3 maanden geleden"; Android's own wording below a month ("3 dagen geleden"). */
+fun yearsAgo(date: Date): String {
+    val then = java.util.Calendar.getInstance().apply { time = date }
+    val now = java.util.Calendar.getInstance()
+    var months = (now.get(java.util.Calendar.YEAR) - then.get(java.util.Calendar.YEAR)) * 12 +
+        now.get(java.util.Calendar.MONTH) - then.get(java.util.Calendar.MONTH)
+    if (now.get(java.util.Calendar.DAY_OF_MONTH) < then.get(java.util.Calendar.DAY_OF_MONTH)) months--
+    val nl = Locale.getDefault().language == "nl"
+    return when {
+        months >= 12 -> (months / 12).let { if (nl) "$it jaar geleden" else if (it == 1) "1 year ago" else "$it years ago" }
+        months >= 1 -> if (nl) (if (months == 1) "1 maand geleden" else "$months maanden geleden")
+            else if (months == 1) "1 month ago" else "$months months ago"
+        else -> android.text.format.DateUtils.getRelativeTimeSpanString(
+            date.time, System.currentTimeMillis(), android.text.format.DateUtils.DAY_IN_MILLIS
+        ).toString()
+    }
 }
 
 /** The NAS photo service (slideshow/frameo-slideshow): GET <base>/api/next. */
@@ -182,10 +201,58 @@ class PhotoShowView(
         override fun removeEldestEntry(e: MutableMap.MutableEntry<String, PhotoInfo>) = size > 100
     }
 
+    // Overlays: big time and the day on a translucent panel top right; the photo's date and place bottom left.
+    private fun overlayText(size: Float, color: Int, font: String) = TextView(context).apply {
+        textSize = size; setTextColor(color); gravity = Gravity.END
+        typeface = android.graphics.Typeface.create(font, android.graphics.Typeface.NORMAL)
+        setShadowLayer(10f, 0f, 2f, 0xB0000000.toInt())
+        includeFontPadding = false
+    }
+    private val clockText = overlayText(76f, 0xF2FFFFFF.toInt(), "sans-serif-light")
+    private val dayText = overlayText(22f, 0xDDFFFFFF.toInt(), "sans-serif")
+    private val photoText = overlayText(14f, 0xCCFFFFFF.toInt(), "sans-serif").apply {
+        gravity = Gravity.START; setLineSpacing(0f, 1.2f)
+    }
+    private fun panel() = android.graphics.drawable.GradientDrawable().apply {
+        setColor(0x73000000); cornerRadius = 18 * resources.displayMetrics.density
+    }
+    private val overlay = LinearLayout(ctx).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.END
+        background = panel()
+        setPadding(dp(24), dp(14), dp(24), dp(16))
+        addView(clockText)
+        addView(dayText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+    }
+    private val photoPanel = FrameLayout(ctx).apply {
+        background = panel()
+        setPadding(dp(16), dp(10), dp(16), dp(12))
+        alpha = 0f
+        addView(photoText)
+    }
+    private val tick = object : Runnable {
+        override fun run() {
+            val now = Date()
+            clockText.text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(now)
+            dayText.text = SimpleDateFormat("EEEE d MMMM", Locale.getDefault()).format(now)
+            ui.postDelayed(this, 60_000 - System.currentTimeMillis() % 60_000 + 50)
+        }
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
     init {
         setBackgroundColor(Color.BLACK)
         layers.forEach { addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)) }
         addView(message, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(overlay, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(20); rightMargin = dp(24)
+        })
+        addView(photoPanel, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
+            bottomMargin = dp(20); leftMargin = dp(24)
+        })
+        photoText.maxWidth = dp(460)
+        tick.run()
         screen = Point().also {
             (ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealSize(it)
         }
@@ -209,6 +276,7 @@ class PhotoShowView(
         worker.shutdownNow()
         infoWorker.shutdownNow()
         ui.removeCallbacksAndMessages(null)
+        photoPanel.animate().cancel()
         (kenBurns + fades).forEach { it?.cancel() }
     }
 
@@ -254,6 +322,7 @@ class PhotoShowView(
                 display(s.bitmap)
                 current = photos
                 onSlide?.invoke()
+                updatePhotoText()
             }
         }
         prefetch(pos + slideSize, 4, w, h)
@@ -381,6 +450,31 @@ class PhotoShowView(
     }
 
     // ---------- UI thread ----------
+
+    /** Fades the corner's photo details out, and back in once they're known for the new slide. */
+    private fun updatePhotoText() {
+        photoPanel.animate().cancel()
+        photoPanel.animate().alpha(0f).setDuration(400).start()
+        if (!source.hasInfo) return
+        details { infos ->
+            val text = infos.filterNotNull().map { describe(it) }.filter { it.isNotEmpty() }.joinToString("\n\n")
+            if (text.isEmpty()) return@details
+            photoPanel.animate().cancel()
+            photoPanel.animate().alpha(0f).setDuration(200).withEndAction {
+                photoText.text = text
+                photoPanel.animate().alpha(1f).setDuration(800).start()
+            }.start()
+        }
+    }
+
+    /** When (and how long ago), where and who. */
+    private fun describe(info: PhotoInfo): String {
+        val lines = ArrayList<String>()
+        info.date?.let { lines += SimpleDateFormat("d MMMM yyyy", Locale.getDefault()).format(it) + "  ·  " + yearsAgo(it) }
+        info.place?.let { lines += it }
+        info.people.takeIf { it.isNotEmpty() }?.let { lines += it.joinToString(", ") }
+        return lines.joinToString("\n")
+    }
 
     private fun display(bmp: Bitmap) {
         message.visibility = GONE
